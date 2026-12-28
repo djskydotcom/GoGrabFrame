@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -171,34 +172,39 @@ def extract_last_frame(video, padding_percent=0.0, padding_style='Black'):
 
 
 def get_video_info(video):
-    """Get video metadata like duration, resolution, and FPS."""
-    result = subprocess.run(
-        [
-            find_ffmpeg(), '-v', 'error', '-show_entries',
-            'format=duration:stream=width,height,r_frame_rate',
-            '-of', 'default=noprint_wrappers=1', video
-        ],
-        capture_output=True, text=True, check=False
-    )
-    
-    if result.returncode != 0:
-        raise RuntimeError(f'FFmpeg error: {result.stderr}')
-    
-    info = {'duration': 0, 'width': 0, 'height': 0, 'fps': 0}
-    for line in result.stdout.strip().split('\n'):
-        if '=' in line:
-            key, value = line.split('=', 1)
-            if key == 'duration':
-                info['duration'] = float(value)
-            elif key == 'width':
-                info['width'] = int(value)
-            elif key == 'height':
-                info['height'] = int(value)
-            elif key == 'r_frame_rate' and '/' in value:
-                num, den = map(float, value.split('/'))
-                info['fps'] = num / den if den != 0 else 0
-    
-    return info
+    """Get video metadata like duration, resolution, and FPS using ffmpeg."""
+    try:
+        # Use ffmpeg to extract metadata from the video
+        result = subprocess.run(
+            [find_ffmpeg(), '-v', 'quiet', '-hide_banner', '-i', video],
+            capture_output=True, text=True, check=False
+        )
+        
+        # Parse ffmpeg stderr for video information
+        output = result.stderr + result.stdout
+        
+        info = {'duration': 0, 'width': 0, 'height': 0, 'fps': 0}
+        
+        # Extract duration (format: Duration: HH:MM:SS.ms)
+        duration_match = re.search(r'Duration: (\d+):(\d+):(\d+\.?\d*)', output)
+        if duration_match:
+            h, m, s = duration_match.groups()
+            info['duration'] = int(h) * 3600 + int(m) * 60 + float(s)
+        
+        # Extract resolution (format: 1920x1080)
+        res_match = re.search(r'(\d{3,5})x(\d{3,5})', output)
+        if res_match:
+            info['width'] = int(res_match.group(1))
+            info['height'] = int(res_match.group(2))
+        
+        # Extract FPS (format: 29.97 fps, 30 fps, etc)
+        fps_match = re.search(r'(\d+\.?\d*)\s*fps', output)
+        if fps_match:
+            info['fps'] = float(fps_match.group(1))
+        
+        return info
+    except Exception as error:
+        raise RuntimeError(f'Could not read video metadata: {str(error)}')
 
 
 def get_settings_path():
