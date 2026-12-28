@@ -4,6 +4,9 @@
 
 Go!GrabFrame is a small Windows utility for pulling useful still frames from video, especially short AI-generated clips that you want to continue into another generation.
 
+<img width="902" height="732" alt="image" src="https://raw.githubusercontent.com/djskydotcom/fatuitio-apps/refs/heads/main/GoGrabFrame.jpg" />
+
+
 The basic workflow is simple:
 
 `AI VIDEO >> LAST FRAMES >> SELECT >> CONTINUE`
