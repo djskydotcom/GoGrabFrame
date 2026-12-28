@@ -30,3 +30,33 @@ Thumbs.db
 *.avi
 *.mkv
 *.webm
+*.m4v
+
+# Backups and version files
+*.backup
+*.bak
+*.old
+*~
+
+# IDE
+.idea/
+*.swp
+*.swo
+
+# Session/state files
+*.session
+.session-*
+
+# Output directories (extracted frames)
+*_frames/
+*_output/
+extracted_*/
+frames_*/
+
+# User settings (keep .gograbframe.json though)
+# Users might want to track their settings
+
+# Development artifacts
+*.egg-info/
+.eggs/
+*.egg

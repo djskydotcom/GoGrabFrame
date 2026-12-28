@@ -5,6 +5,8 @@ import tempfile
 import tkinter as tk
 from collections import deque
 from tkinter import filedialog, messagebox, ttk
+import threading
+import json
 
 try:
     from PIL import Image, ImageFilter, ImageTk
@@ -18,7 +20,8 @@ except ImportError:
     BaseTk, DRAG_DROP_AVAILABLE = tk.Tk, False
 
 
-APP_TITLE = 'Go!GrabFrame'
+VERSION = '0.2.0'
+APP_TITLE = f'Go!GrabFrame v{VERSION}'
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v'}
 THEMES = {
     'light': {
@@ -167,6 +170,151 @@ def extract_last_frame(video, padding_percent=0.0, padding_style='Black'):
             shutil.rmtree(directory, ignore_errors=True)
 
 
+def get_video_info(video):
+    """Get video metadata like duration, resolution, and FPS."""
+    result = subprocess.run(
+        [
+            find_ffmpeg(), '-v', 'error', '-show_entries',
+            'format=duration:stream=width,height,r_frame_rate',
+            '-of', 'default=noprint_wrappers=1', video
+        ],
+        capture_output=True, text=True, check=False
+    )
+    
+    if result.returncode != 0:
+        raise RuntimeError(f'FFmpeg error: {result.stderr}')
+    
+    info = {'duration': 0, 'width': 0, 'height': 0, 'fps': 0}
+    for line in result.stdout.strip().split('\n'):
+        if '=' in line:
+            key, value = line.split('=', 1)
+            if key == 'duration':
+                info['duration'] = float(value)
+            elif key == 'width':
+                info['width'] = int(value)
+            elif key == 'height':
+                info['height'] = int(value)
+            elif key == 'r_frame_rate' and '/' in value:
+                num, den = map(float, value.split('/'))
+                info['fps'] = num / den if den != 0 else 0
+    
+    return info
+
+
+def get_settings_path():
+    return os.path.expanduser('~/.gograbframe.json')
+
+
+def load_settings_file():
+    try:
+        path = get_settings_path()
+        if os.path.exists(path):
+            with open(path, 'r') as f:
+                return json.load(f)
+    except (json.JSONDecodeError, IOError):
+        pass
+    return {}
+
+
+def save_settings_file(settings):
+    try:
+        with open(get_settings_path(), 'w') as f:
+            json.dump(settings, f)
+    except IOError:
+        pass
+
+
+def get_video_metadata(video_path):
+    """Get video metadata using ffprobe."""
+    try:
+        executable = find_ffmpeg()
+        if not executable:
+            return None
+        
+        ffprobe_path = os.path.join(os.path.dirname(executable), 'ffprobe.exe')
+        if not os.path.exists(ffprobe_path):
+            ffprobe_path = shutil.which('ffprobe')
+        
+        if not ffprobe_path:
+            return None
+        
+        result = subprocess.run(
+            [ffprobe_path, '-v', 'error', '-show_entries',
+             'format=duration,size:stream=width,height,codec_name,bit_rate',
+             '-of', 'default=noprint_wrappers=1:nokey=1:noinvoke=1', video_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            **spopts()
+        )
+        
+        if result.returncode == 0:
+            lines = result.stdout.strip().split('\n')
+            metadata = {}
+            if len(lines) >= 1:
+                try:
+                    metadata['duration'] = float(lines[0])
+                except (ValueError, IndexError):
+                    pass
+            if len(lines) >= 2:
+                try:
+                    metadata['size'] = int(lines[1])
+                except (ValueError, IndexError):
+                    pass
+            if len(lines) >= 3:
+                try:
+                    metadata['width'] = int(lines[2])
+                except (ValueError, IndexError):
+                    pass
+            if len(lines) >= 4:
+                try:
+                    metadata['height'] = int(lines[3])
+                except (ValueError, IndexError):
+                    pass
+            if len(lines) >= 5:
+                metadata['codec'] = lines[4] if lines[4] else 'Unknown'
+            if len(lines) >= 6:
+                try:
+                    metadata['bitrate'] = int(lines[5])
+                except (ValueError, IndexError):
+                    pass
+            
+            return metadata if metadata else None
+    except Exception:
+        pass
+    return None
+
+
+def format_metadata(video_path, metadata):
+    """Format metadata for display."""
+    if not metadata:
+        return None
+    
+    text = []
+    
+    if 'width' in metadata and 'height' in metadata:
+        text.append(f"{metadata['width']}x{metadata['height']}")
+    
+    if 'duration' in metadata:
+        duration = metadata['duration']
+        minutes = int(duration) // 60
+        seconds = int(duration) % 60
+        text.append(f"{minutes}m {seconds}s")
+    
+    if 'codec' in metadata:
+        text.append(metadata['codec'].upper())
+    
+    if 'bitrate' in metadata and metadata['bitrate'] > 0:
+        bitrate_mbps = metadata['bitrate'] / 1_000_000
+        text.append(f"{bitrate_mbps:.1f} Mbps")
+    
+    if 'size' in metadata:
+        size_mb = metadata['size'] / (1024 * 1024)
+        text.append(f"{size_mb:.1f} MB")
+    
+    return ' | '.join(text) if text else None
+
+
 class App(BaseTk):
     def __init__(self):
         super().__init__()
@@ -187,8 +335,12 @@ class App(BaseTk):
         self.widgets = []
         self.lines = []
         self.preview_windows = []
+        self.preview_panel = None
+        self.preview_cache = {}
+        self.current_preview_video = None
 
         self.build()
+        self.load_settings()
         self.apply_theme()
         self.update_padding_controls()
 
@@ -258,13 +410,38 @@ class App(BaseTk):
                 '<<Drop>>',
                 lambda event: self.add_files(self.tk.splitlist(event.data))
             )
+        
+        self.listbox.bind('<<ListboxSelect>>', lambda e: self.on_video_selected())
+
+        button_row = tk.Frame(panel)
+        button_row.pack(anchor='e', pady=(8, 0))
+        self.widgets.append((button_row, 'panel'))
+
+        open_folder = tk.Button(
+            button_row, text='[ OPEN FOLDER ]', command=self.open_folder,
+            font=('Consolas', 9, 'bold'), bd=1, padx=4
+        )
+        open_folder.pack(side='right', padx=(4, 0))
+        self.widgets.append((open_folder, 'button'))
 
         add = tk.Button(
-            panel, text='[ + ADD VIDEOS ]', command=self.choose,
+            button_row, text='[ + ADD VIDEOS ]', command=self.choose,
             font=('Consolas', 9, 'bold'), bd=1
         )
-        add.pack(anchor='e', pady=(8, 0))
+        add.pack(side='right')
         self.widgets.append((add, 'button'))
+
+        self.section_label(root, 'PREVIEW', 'cyan')
+        preview_frame = tk.Frame(root, bg='black', bd=1, relief='solid')
+        preview_frame.pack(fill='both', expand=True, padx=4, pady=4)
+        self.widgets.append((preview_frame, 'bg'))
+        
+        self.preview_label = tk.Label(
+            preview_frame, text='No video selected', fg='gray', bg='black',
+            font=('Consolas', 8), height=12
+        )
+        self.preview_label.pack(fill='both', expand=True, padx=4, pady=4)
+        self.widgets.append((self.preview_label, 'text'))
 
         self.section_label(root, 'OUTPUT // FRAME', 'pink')
         opts = tk.Frame(root)
@@ -366,6 +543,14 @@ class App(BaseTk):
         status.pack(fill='x')
         self.widgets.append((status, 'muted'))
 
+        self.bind('<space>', lambda e: self.preview())
+        self.bind('s', lambda e: self.extract())
+        self.bind('S', lambda e: self.extract())
+        self.bind('o', lambda e: self.open_folder())
+        self.bind('O', lambda e: self.open_folder())
+        self.bind('c', lambda e: self.clear())
+        self.bind('C', lambda e: self.clear())
+
     def apply_theme(self):
         theme = THEMES['dark' if self.dark.get() else 'light']
         self.configure(bg=theme['bg'])
@@ -430,6 +615,27 @@ class App(BaseTk):
         for radio in self.style_radios:
             radio.configure(state=style_state)
 
+    def load_settings(self):
+        """Load user preferences from settings file."""
+        settings = load_settings_file()
+        if settings:
+            choice = settings.get('padding_choice', 'Off')
+            if choice in ('Off', '2.5%', '5%', '7.5%', 'Custom%'):
+                self.padding_choice.set(choice)
+            self.padding_style.set(settings.get('padding_style', 'Black'))
+            self.custom_padding.set(settings.get('custom_padding', '5.0'))
+            self.dark.set(settings.get('dark_mode', True))
+
+    def save_settings(self):
+        """Save user preferences to settings file."""
+        settings = {
+            'padding_choice': self.padding_choice.get(),
+            'padding_style': self.padding_style.get(),
+            'custom_padding': self.custom_padding.get(),
+            'dark_mode': self.dark.get()
+        }
+        save_settings_file(settings)
+
     def get_padding_settings(self):
         choice = self.padding_choice.get()
         if choice == 'Off':
@@ -447,12 +653,27 @@ class App(BaseTk):
     def toggle_theme(self):
         self.dark.set(not self.dark.get())
         self.apply_theme()
+        self.save_settings()
 
     def choose(self):
         self.add_files(filedialog.askopenfilenames(filetypes=[
             ('Video files', '*.mp4 *.mov *.mkv *.avi *.webm *.m4v'),
             ('All files', '*.*')
         ]))
+
+    def open_folder(self):
+        """Open the folder containing the selected video."""
+        video = self.selected()
+        if not video:
+            return messagebox.showinfo(APP_TITLE, 'Select a video first.')
+        folder = os.path.dirname(video)
+        try:
+            if os.name == 'nt':
+                os.startfile(folder)
+            else:
+                subprocess.Popen(['xdg-open', folder])
+        except Exception as error:
+            messagebox.showerror(APP_TITLE, f'Could not open folder: {error}')
 
     def add_files(self, paths):
         for path in paths:
@@ -477,6 +698,29 @@ class App(BaseTk):
         selection = self.listbox.curselection()
         return self.files[selection[0]] if selection else self.files[0]
 
+    def on_video_selected(self):
+        """Update the preview panel with info about the selected video."""
+        video = self.selected()
+        if not video:
+            self.preview_label.config(text='No video selected', fg='gray')
+            return
+        
+        try:
+            info = get_video_info(video)
+            preview_text = (
+                f"File: {os.path.basename(video)}\n\n"
+                f"Duration: {info['duration']:.2f}s\n"
+                f"Resolution: {info['width']}x{info['height']}\n"
+                f"FPS: {info['fps']:.2f}\n"
+                f"Format: {os.path.splitext(video)[1].upper()[1:]}\n"
+                f"Path: {video}"
+            )
+            self.preview_label.config(text=preview_text, fg='cyan')
+        except Exception as error:
+            self.preview_label.config(
+                text=f'Error reading video:\n{str(error)}', fg='red'
+            )
+
     def extract(self):
         if not self.files:
             return messagebox.showinfo(APP_TITLE, 'Add at least one video first.')
@@ -487,26 +731,41 @@ class App(BaseTk):
         try:
             padding_percent, padding_style = self.get_padding_settings()
             self.config(cursor='watch')
+            failed_videos = []
+            
             for index, video in enumerate(self.files, 1):
                 self.status.set(
                     f'PROCESSING // {index}/{len(self.files)} // '
                     f'{os.path.basename(video)}'
                 )
                 self.update_idletasks()
-                if self.first.get():
-                    extract_first_frame(video, padding_percent, padding_style)
-                if self.last.get():
-                    extract_last_frame(video, padding_percent, padding_style)
+                try:
+                    if self.first.get():
+                        extract_first_frame(video, padding_percent, padding_style)
+                    if self.last.get():
+                        extract_last_frame(video, padding_percent, padding_style)
+                except Exception as error:
+                    failed_videos.append((os.path.basename(video), str(error)[:60]))
+            
             suffix = (
                 ' // NO PADDING' if padding_percent == 0
                 else f' // {padding_percent:g}% {padding_style.upper()}'
             )
-            self.status.set(
-                f'COMPLETE // {len(self.files)} VIDEO(S) PROCESSED{suffix}'
-            )
-            messagebox.showinfo(
-                APP_TITLE, 'Done. Frames were saved beside the source video.'
-            )
+            
+            if failed_videos:
+                success_count = len(self.files) - len(failed_videos)
+                msg = f'Processed {success_count}/{len(self.files)} videos{suffix}.\n\n'
+                msg += 'Failed:\n' + '\n'.join(f'  * {name}' for name, _ in failed_videos[:5])
+                self.status.set('COMPLETE // WITH ERRORS')
+                messagebox.showwarning(APP_TITLE, msg)
+            else:
+                self.status.set(
+                    f'COMPLETE // {len(self.files)} VIDEO(S) PROCESSED{suffix}'
+                )
+                messagebox.showinfo(
+                    APP_TITLE, 'Done. Frames were saved beside the source video.'
+                )
+            self.save_settings()
         except Exception as error:
             self.status.set('ERROR // EXTRACTION')
             messagebox.showerror(APP_TITLE, str(error))
@@ -521,15 +780,38 @@ class App(BaseTk):
             return messagebox.showerror(
                 APP_TITLE, 'Pillow is required. Run: pip install Pillow'
             )
+        
+        self.status.set('READING // FINAL FOUR FRAMES')
+        self.config(cursor='watch')
+        
+        def load_frames():
+            try:
+                directory, frames = get_final_frames(video, 4)
+                self.after(0, self.show_preview, video, directory, frames)
+                self.after(0, lambda: self.status.set('READY // FINAL FOUR FRAMES'))
+            except Exception as error:
+                self.after(0, lambda: self.status.set('ERROR // PREVIEW'))
+                self.after(0, lambda: messagebox.showerror(APP_TITLE, str(error)))
+            finally:
+                self.after(0, lambda: self.config(cursor=''))
+        
+        thread = threading.Thread(target=load_frames, daemon=True)
+        thread.start()
+
+    def cleanup_preview(self, preview):
+        """Remove preview window and clean up its temporary files."""
         try:
-            self.status.set('READING // FINAL FOUR FRAMES')
-            self.update_idletasks()
-            directory, frames = get_final_frames(video, 4)
-            self.show_preview(video, directory, frames)
-            self.status.set('READY // FINAL FOUR FRAMES')
-        except Exception as error:
-            self.status.set('ERROR // PREVIEW')
-            messagebox.showerror(APP_TITLE, str(error))
+            if hasattr(preview, 'tempdir') and preview.tempdir:
+                if os.path.exists(preview.tempdir):
+                    shutil.rmtree(preview.tempdir, ignore_errors=True)
+        except Exception:
+            pass
+        if preview in self.preview_windows:
+            self.preview_windows.remove(preview)
+        try:
+            preview.destroy()
+        except tk.TclError:
+            pass
 
     def show_preview(self, video, tempdir, frames):
         preview = tk.Toplevel(self)
@@ -540,6 +822,11 @@ class App(BaseTk):
         preview.selected = None
         preview.tempdir = tempdir
         self.preview_windows.append(preview)
+
+        def on_closing():
+            self.cleanup_preview(preview)
+        
+        preview.protocol("WM_DELETE_WINDOW", on_closing)
 
         outer = tk.Frame(preview, padx=18, pady=16, name='outer')
         outer.pack(fill='both', expand=True)
@@ -583,6 +870,12 @@ class App(BaseTk):
             image.thumbnail((250, 245))
             photo = ImageTk.PhotoImage(image)
             preview.photos.append(photo)
+            frame_time_label = tk.Label(
+                cell, text=f'{path.split("frame_")[-1].replace(".png", "")}',
+                font=('Consolas', 8),
+                name=f'time{index}'
+            )
+            frame_time_label.pack(anchor='w')
             button = tk.Button(
                 cell, image=photo, bd=0, highlightthickness=1,
                 name=f'img{index}'
@@ -653,6 +946,9 @@ class App(BaseTk):
                     preview.nametowidget(
                         f'outer.row.cell{index}.label{index}'
                     ).configure(bg=theme['panel'], fg=theme[colors[index]])
+                    preview.nametowidget(
+                        f'outer.row.cell{index}.time{index}'
+                    ).configure(bg=theme['panel'], fg=theme['muted'])
                     preview.nametowidget(
                         f'outer.row.cell{index}.img{index}'
                     ).configure(
